@@ -107,14 +107,14 @@ class KommoService:
         cleaned = "".join(c for c in phone if c.isdigit())
         if has_plus:
             cleaned = "+" + cleaned
-        if len(cleaned.lstrip("+")) == 11 and cleaned.lstrip("+").startswith("1"):
-            cleaned = "+" + cleaned.lstrip("+")[1:]
+        else:
+            cleaned = "+" + cleaned
         payload = [{
             "name": name,
             "custom_fields_values": [
                 {
                     "field_code": "PHONE",
-                    "values": [{"value": cleaned, "enum_code": "WORK"}],
+                    "values": [{"value": f'{cleaned}', "enum_code": "WORK"}],
                 }
             ],
         }]
