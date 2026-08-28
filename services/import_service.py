@@ -1,66 +1,50 @@
-import unicodedata
 import time
 from datetime import datetime
 from typing import Optional
-from thefuzz import fuzz
-from services.kommo_service import KommoService
-
-
-def normalize_name(name: str) -> str:
-    if not name:
-        return ""
-    name = str(name).strip().lower()
-    name = unicodedata.normalize("NFD", name).encode("ascii", "ignore").decode("ascii")
-    name = "".join(c for c in name if c.isalnum() or c.isspace())
-    name = " ".join(name.split())
-    return name
-
-
-def fuzzy_match_names(name1: str, name2: str, threshold: int = 85) -> bool:
-    n1 = normalize_name(name1)
-    n2 = normalize_name(name2)
-    if not n1 or not n2:
-        return False
-    ratio = fuzz.ratio(n1, n2)
-    if ratio >= threshold:
-        return True
-    tokens1 = set(n1.split())
-    tokens2 = set(n2.split())
-    if tokens1 & tokens2:
-        partial = fuzz.partial_ratio(n1, n2)
-        if partial >= threshold:
-            return True
-    return False
+from services.kommo_service import KommoService, normalize_phone
 
 
 def find_existing_lead(row: dict, column_map: dict, kommo: KommoService, pipeline_id: int) -> dict:
-    lead_name = row.get("Lead Name", "")
-    if not lead_name:
-        return {"found": False, "lead_id": None, "lead_name": lead_name, "kommo_name": ""}
+    lead_name = str(row.get("Lead Name", "")).strip()
+    phone = str(row.get("Phone Number", "")).strip()
+    empty = {
+        "found": False,
+        "lead_id": None,
+        "existing_contact_id": None,
+        "lead_name": lead_name,
+        "kommo_name": "",
+        "kommo_phone": "",
+    }
+    if not phone or not normalize_phone(phone):
+        return empty
 
-    results = kommo.search_leads_by_name(lead_name, pipeline_id=pipeline_id, limit=50)
-    for lead in results:
-        kommo_name = lead.get("name", "")
-        if fuzzy_match_names(lead_name, kommo_name):
-            return {
-                "found": True,
-                "lead_id": lead.get("id"),
-                "lead_name": lead_name,
-                "kommo_name": kommo_name,
-            }
-        for cf in lead.get("custom_fields_values") or []:
-            if cf.get("values"):
-                for v in cf["values"]:
-                    val = v.get("value", "")
-                    if val and fuzzy_match_names(lead_name, val):
-                        return {
-                            "found": True,
-                            "lead_id": lead.get("id"),
-                            "lead_name": lead_name,
-                            "kommo_name": kommo_name,
-                        }
+    result = kommo.search_contacts_by_phone(phone, pipeline_id=pipeline_id)
+    leads = result.get("leads", [])
+    orphan_contacts = result.get("orphan_contacts", [])
 
-    return {"found": False, "lead_id": None, "lead_name": lead_name, "kommo_name": ""}
+    if leads:
+        lead = leads[0]
+        return {
+            "found": True,
+            "lead_id": lead.get("id"),
+            "existing_contact_id": None,
+            "lead_name": lead_name,
+            "kommo_name": lead.get("name", ""),
+            "kommo_phone": phone,
+        }
+
+    if orphan_contacts:
+        contact = orphan_contacts[0]
+        return {
+            "found": True,
+            "lead_id": None,
+            "existing_contact_id": contact.get("id"),
+            "lead_name": lead_name,
+            "kommo_name": contact.get("name", ""),
+            "kommo_phone": phone,
+        }
+
+    return empty
 
 
 def analyze_rows(rows: list, column_map: dict, subdomain: str, token: str, pipeline_id: int) -> list:
@@ -71,8 +55,10 @@ def analyze_rows(rows: list, column_map: dict, subdomain: str, token: str, pipel
         results.append({
             "found": match["found"],
             "lead_id": match["lead_id"],
+            "existing_contact_id": match["existing_contact_id"],
             "lead_name": match["lead_name"],
             "kommo_name": match["kommo_name"],
+            "kommo_phone": match["kommo_phone"],
             "row": row,
         })
         if i < len(rows) - 1:
@@ -80,22 +66,14 @@ def analyze_rows(rows: list, column_map: dict, subdomain: str, token: str, pipel
     return results
 
 
-def create_new_contact(lead_name: str, phone: str, kommo: KommoService) -> Optional[int]:
+def create_new_contact(lead_name: str, phone: str, kommo: KommoService, email: Optional[str] = None) -> Optional[int]:
     if not lead_name or not phone:
         return None
 
     name_parts = str(lead_name).strip().split()
     contact_name = name_parts[0] if name_parts else str(lead_name)
 
-    contact = kommo.create_contact(contact_name, str(phone))
-    if contact:
-        return contact.get("id")
-    return None
-
-    name_parts = str(lead_name).strip().split()
-    contact_name = name_parts[0] if name_parts else str(lead_name)
-
-    contact = kommo.create_contact(contact_name, str(phone))
+    contact = kommo.create_contact(contact_name, str(phone), email=email)
     if contact:
         return contact.get("id")
     return None
@@ -104,7 +82,7 @@ def create_new_contact(lead_name: str, phone: str, kommo: KommoService) -> Optio
 def build_custom_fields(row: dict, column_map: dict) -> list:
     cfvs = []
     for col_name, field_id in column_map.items():
-        if col_name in ("Lead Name", "Phone Number"):
+        if col_name in ("Lead Name", "Phone Number", "Work email"):
             continue
         value = row.get(col_name, "")
         if value is None or str(value).strip() == "":
@@ -126,7 +104,7 @@ def confirm_import(rows: list, column_map: dict, subdomain: str, token: str,
 
     for item in rows:
         row = item["row"]
-        if item["found"]:
+        if item["found"] and item.get("lead_id"):
             results.append({
                 "status": "skipped",
                 "lead_name": item["lead_name"],
@@ -136,6 +114,7 @@ def confirm_import(rows: list, column_map: dict, subdomain: str, token: str,
 
         lead_name = row.get("Lead Name", "").strip()
         phone = row.get("Phone Number", "").strip()
+        email = row.get("Work email", "").strip()
 
         if not lead_name:
             results.append({
@@ -145,7 +124,11 @@ def confirm_import(rows: list, column_map: dict, subdomain: str, token: str,
             })
             continue
 
-        contact_id = create_new_contact(lead_name, phone, kommo)
+        existing_contact_id = item.get("existing_contact_id")
+        if existing_contact_id:
+            contact_id = existing_contact_id
+        else:
+            contact_id = create_new_contact(lead_name, phone, kommo, email=email)
 
         cfvs = build_custom_fields(row, column_map)
 
@@ -163,6 +146,7 @@ def confirm_import(rows: list, column_map: dict, subdomain: str, token: str,
                 "status": "created",
                 "lead_name": lead_name,
                 "lead_id": lead.get("id"),
+                "reused_contact": bool(existing_contact_id),
             })
         else:
             results.append({
